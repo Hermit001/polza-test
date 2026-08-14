@@ -1,0 +1,7 @@
+requests==2.32.3
+beautifulsoup4==4.12.3
+dnspython==2.7.0
+
+# Нужен только для режима --backend api. Для работы через Claude Code CLI не требуется.
+# anthropic>=0.40
+# python-dotenv>=1.0
