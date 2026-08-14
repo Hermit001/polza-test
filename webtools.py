@@ -80,6 +80,37 @@ def fetch(url: str, use_cache: bool = True) -> str:
     return html
 
 
+def content_text(html: str, limit: int = 6000) -> str:
+    """
+    Достаёт из HTML именно содержание, отбрасывая навигацию.
+
+    Приём простой и работает почти везде: пункт меню это короткая строка
+    из одного-двух слов, а факт о компании это длинная строка или строка
+    с цифрой. На сайтах с большим каталогом меню занимает несколько тысяч
+    символов и без такой фильтрации вытесняет из выборки весь полезный текст.
+    """
+    if not html:
+        return ""
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup(["script", "style", "noscript", "svg", "nav", "footer", "form"]):
+        tag.decompose()
+
+    lines = []
+    seen = set()
+    for line in soup.get_text("\n", strip=True).split("\n"):
+        line = line.strip()
+        if not line or line in seen:
+            continue
+        has_digit = any(ch.isdigit() for ch in line)
+        # Длинная строка это почти наверняка предложение.
+        # Короткая с цифрой это факт вроде «более 1700 станков с 2007 года».
+        if len(line) > 45 or (len(line) > 20 and has_digit):
+            lines.append(line)
+            seen.add(line)
+
+    return "\n".join(lines)[:limit]
+
+
 def visible_text(html: str, limit: int = 6000) -> str:
     """
     Достаёт из HTML читаемый текст: выкидывает скрипты, стили и навигацию,

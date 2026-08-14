@@ -25,12 +25,14 @@
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
-from webtools import fetch, visible_text, find_links, read_csv, write_csv
+from webtools import fetch, content_text, find_links, read_csv, write_csv
 
 try:
     from dotenv import load_dotenv
@@ -46,21 +48,29 @@ NO_DATA = "НЕТ ДАННЫХ"
 CLI_TIMEOUT = 180     # секунд на один вызов командной строки
 CLI_PAUSE = 2.0       # пауза между вызовами
 
-PROMPT = """Ты помогаешь готовить холодную B2B-рассылку.
+PROMPT = """Ты готовишь одну строку для холодного B2B-письма.
 
 Ниже текст со страниц сайта компании «{company}».
 
-Напиши 1–2 предложения на русском языке для персонализации письма этой компании.
+Напиши 1–2 предложения на русском языке: наблюдение о компании, с которого
+начнётся письмо.
 
-Жёсткие требования:
-1. Используй ТОЛЬКО факты из текста ниже. Ничего не добавляй от себя.
-2. Никаких общих слов вроде «динамично развивающаяся компания», «лидер рынка»,
-   «широкий ассортимент». Нужен конкретный факт: направление, продукт, событие,
-   цифра, география, недавнее изменение.
-3. Не хвали компанию и не продавай ничего. Только наблюдение.
-4. Если в тексте нет ни одного конкретного факта, годного для персонализации,
-   верни ровно: {no_data}
-5. В ответе не должно быть ничего, кроме самих предложений или {no_data}.
+Что годится как факт: чем компания занимается конкретно, какой продукт делает,
+с какого года работает, в каком городе, сколько объектов или клиентов, недавнее
+событие или запуск. Годится любая конкретика, привязанная к этой компании.
+
+Что не годится: «динамично развивающаяся компания», «лидер рынка», «широкий
+ассортимент», «индивидуальный подход». Это можно сказать про кого угодно.
+
+Правила:
+1. Только факты из текста ниже. Ничего от себя.
+2. Факт про саму компанию «{company}». На страницах бывают её клиенты, партнёры
+   и их адреса. Чужой факт не бери.
+3. Не хвали и не продавай. Просто наблюдение.
+4. Ответ это только сами предложения. Без пояснений, без рассуждений о задании,
+   без упоминания файлов.
+5. {no_data} возвращай только если в тексте вообще нет описания деятельности,
+   одни контакты и меню. Если компания хоть как-то описала, что делает, это факт.
 
 ТЕКСТ САЙТА:
 {text}
@@ -81,12 +91,18 @@ def make_cli_caller():
             "Если её нет, поставь Claude Code или запусти с --backend api."
         )
 
+    # Пустая папка для запуска. Claude Code это агент: в рабочем каталоге
+    # он видит файлы и может начать их читать вместо ответа на вопрос.
+    # На прогоне это дало персонализацию с рассуждением про data/seed.csv.
+    sandbox = tempfile.mkdtemp(prefix="claude-run-")
+
     def call(prompt):
         completed = subprocess.run(
             ["claude", "-p", prompt],
             capture_output=True,
             text=True,
             timeout=CLI_TIMEOUT,
+            cwd=sandbox,
         )
         if completed.returncode != 0:
             raise RuntimeError((completed.stderr or "claude вернул ошибку")[:200])
@@ -132,13 +148,13 @@ def gather_text(website):
         return "", []
 
     sources = [website]
-    chunks = [visible_text(home, limit=4000)]
+    chunks = [content_text(home, limit=4500)]
 
     for link in find_links(home, website, INFO_KEYWORDS)[:2]:
         html = fetch(link)
         if not html:
             continue
-        chunk = visible_text(html, limit=2500)
+        chunk = content_text(html, limit=3000)
         if len(chunk) > 200:
             chunks.append(chunk)
             sources.append(link)
@@ -146,10 +162,18 @@ def gather_text(website):
     return "\n\n".join(chunks), sources
 
 
-def personalize_one(call_model, company, website):
+def personalize_one(call_model, company, website, debug=False):
     result = {"personalization": "", "personalization_source": "", "personalization_status": ""}
 
     text, sources = gather_text(website)
+
+    if debug:
+        print("    [отладка] страниц собрано: {}".format(len(sources)))
+        for s in sources:
+            print("    [отладка]   {}".format(s))
+        print("    [отладка] символов текста: {}".format(len(text)))
+        print("    [отладка] начало текста: {!r}".format(text[:400]))
+
     if len(text) < 300:
         result["personalization_status"] = "сайт не открылся или текста слишком мало"
         return result
@@ -158,6 +182,8 @@ def personalize_one(call_model, company, website):
 
     try:
         answer = call_model(prompt)
+        if debug:
+            print("    [отладка] ответ модели: {!r}".format(answer))
     except subprocess.TimeoutExpired:
         result["personalization_status"] = "модель не ответила за отведённое время"
         return result
@@ -168,6 +194,16 @@ def personalize_one(call_model, company, website):
     # Ответ короче 25 символов почти наверняка означает отказ или мусор.
     if NO_DATA in answer.upper() or len(answer) < 25:
         result["personalization_status"] = "фактов на сайте не нашлось"
+        return result
+
+    # Иногда модель начинает рассуждать о самом задании вместо ответа.
+    # Такой текст в письмо попасть не должен ни при каких условиях.
+    meta_markers = ("в задаче", "в базе", "seed.csv", "несостыков", "нестороннее",
+                    "прежде чем писать", "мой ответ", "я не могу", "уточните")
+    if any(marker in answer.lower() for marker in meta_markers):
+        result["personalization_status"] = "модель ушла в рассуждение, нужна ручная проверка"
+        result["personalization"] = answer
+        result["personalization_source"] = " | ".join(sources)
         return result
 
     result["personalization"] = answer
@@ -183,6 +219,8 @@ def main():
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--backend", choices=["cli", "api"], default="cli",
                         help="cli работает на подписке, api требует ключ")
+    parser.add_argument("--debug", action="store_true",
+                        help="показать, какой текст ушёл в модель и что она вернула")
     args = parser.parse_args()
 
     model = os.getenv("MODEL", "claude-haiku-4-5-20251001")
@@ -197,7 +235,7 @@ def main():
         company = (row.get("company") or "").strip()
         website = (row.get("website") or "").strip()
         print("[{}/{}] {}".format(i, len(rows), company))
-        row.update(personalize_one(call_model, company, website))
+        row.update(personalize_one(call_model, company, website, debug=args.debug))
         print("    {}: {}".format(row["personalization_status"], row["personalization"][:90]))
 
     write_csv(args.output, rows)
